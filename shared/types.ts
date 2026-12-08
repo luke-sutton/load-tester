@@ -17,6 +17,7 @@ export interface TestConfig {
   pagesToTest: number
   stressStartUsers: number
   stressStepUsers: number
+  /** The user has confirmed they're allowed to test this site. */
   permissionConfirmed: boolean
 }
 
@@ -28,23 +29,6 @@ export interface Limits {
   maxTotalRequests: number
   /** Hard ceiling on how long the traffic phase may run, whatever the settings. */
   maxTotalSec: number
-  stressAllowed: boolean
-}
-
-export interface SessionInfo {
-  /** True when running on Netlify (or another public host) rather than on your own machine. */
-  hosted: boolean
-  authRequired: boolean
-  authenticated: boolean
-}
-
-export interface VerificationInfo {
-  host: string
-  token: string
-  fileUrl: string
-  verified: boolean
-  reason: string
-  limits: Limits
 }
 
 export type Severity = 'high' | 'medium' | 'low' | 'info'
@@ -187,7 +171,6 @@ export interface TestReport {
   id: string
   config: TestConfig
   effectiveConfig: TestConfig
-  verified: boolean
   limits: Limits
   analysis: PageAnalysis | null
   umbraco: UmbracoInfo | null
@@ -210,8 +193,3 @@ export type TestEvent =
   | { type: 'tick'; point: TimelinePoint; totalRequests: number; totalErrors: number; elapsedSec: number; plannedSec: number }
   | { type: 'complete'; report: TestReport }
   | { type: 'error'; message: string }
-
-export interface EventsPage {
-  events: TestEvent[]
-  done: boolean
-}

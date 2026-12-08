@@ -61,16 +61,6 @@ export interface FetchOptions {
   maxBodyBytes?: number
 }
 
-type UrlGuard = (url: string) => Promise<void>
-let guard: UrlGuard | null = null
-
-/** When set (hosted mode), every URL and every redirect hop is checked before it is requested. */
-export function setUrlGuard(g: UrlGuard | null): void {
-  guard = g
-}
-
-const MAX_HOPS = 5
-
 /** GET/HEAD with timing. Never throws; network failures come back as status 0 with `error`. */
 export async function timedFetch(url: string, opts: FetchOptions = {}): Promise<TimedResponse> {
   const { method = 'GET', redirect = 'follow', timeoutMs = 15000, readBody = 'discard', maxBodyBytes = 5_000_000 } = opts
@@ -79,21 +69,7 @@ export async function timedFetch(url: string, opts: FetchOptions = {}): Promise<
   const signal = AbortSignal.any(signals)
   const started = performance.now()
   try {
-    let res: Response
-    if (guard) {
-      // Follow redirects by hand so each hop can be checked.
-      let current = url
-      for (let hop = 0; ; hop++) {
-        await guard(current)
-        res = await fetch(current, { method, redirect: 'manual', headers: BASE_HEADERS, signal })
-        const loc = res.headers.get('location')
-        if (redirect === 'manual' || res.status < 300 || res.status >= 400 || !loc || hop >= MAX_HOPS) break
-        await res.body?.cancel()
-        current = new URL(loc, current).href
-      }
-    } else {
-      res = await fetch(url, { method, redirect, headers: BASE_HEADERS, signal })
-    }
+    const res = await fetch(url, { method, redirect, headers: BASE_HEADERS, signal })
     const ttfbMs = performance.now() - started
     let bytes = 0
     const chunks: Uint8Array[] = []

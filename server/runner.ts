@@ -1,55 +1,30 @@
-// The load engine runs in resumable chunks of a few seconds, so it works inside short-lived
-// serverless functions. All progress lives in LoadState, which is saved between chunks.
 import type { LoadResults, Limits, PageStats, SafetyNote, StressStep, TestConfig, TimelinePoint } from '../shared/types.ts'
 import { RateLimiter, sleep, timedFetch } from './http.ts'
 import { histogram, latencyStats, percentile } from './stats.ts'
 
-/** Raw samples stored column by column to keep the saved state compact. */
-export interface Samples {
-  at: number[] // ms since the test started (test time, not wall time)
-  page: number[]
-  status: number[]
-  total: number[]
-  ttfb: number[]
-  bytes: number[]
+interface Sample {
+  at: number // ms since start, when the response finished
+  page: number
+  status: number
+  ttfb: number
+  total: number
+  bytes: number
+  error?: string
 }
 
-export interface LoadState {
-  startedAt: string
-  plannedSec: number
-  /** Whole seconds of test time completed so far. */
-  elapsedSec: number
-  sent: number
-  peakUsers: number
-  samples: Samples
-  errorKinds: Record<string, number>
-  timeline: TimelinePoint[]
-  stressSteps: StressStep[]
-  breakingPoint: StressStep | null
-  stopReason: string | null
-  finished: boolean
-}
-
-export interface ChunkOptions {
+export interface RunOptions {
   config: TestConfig
   pages: string[]
   limits: Limits
   /** Warm single-user response time, used to judge degradation under load. */
   baselineMs: number
-  /** How many seconds of test time this chunk may run. */
-  budgetSec: number
-  isStopRequested: () => Promise<boolean>
+  signal: AbortSignal
   onTick: (point: TimelinePoint, totals: { requests: number; errors: number; elapsedSec: number; plannedSec: number }) => void
   onSafety: (note: SafetyNote) => void
 }
 
 const WINDOW_SEC = 10
-/** Requests still running when a chunk ends are waited on this long before being cut off. */
-const GRACE_MS = 1500
-/** A request cut off at a chunk boundary counts as a timeout only if it had already taken this long. */
-const SLOW_CUTOFF_MS = 5000
-
-const isErr = (status: number) => status === 0 || status >= 400
+const isError = (s: Sample) => s.status === 0 || s.status >= 400
 
 export function stressStepUsers(config: TestConfig): number[] {
   const steps: number[] = []
@@ -58,45 +33,33 @@ export function stressStepUsers(config: TestConfig): number[] {
   return steps
 }
 
-export function newLoadState(config: TestConfig, limits: Limits): LoadState {
-  return {
-    startedAt: new Date().toISOString(),
-    plannedSec: Math.min(plannedSeconds(config), limits.maxTotalSec),
-    elapsedSec: 0,
-    sent: 0,
-    peakUsers: 0,
-    samples: { at: [], page: [], status: [], total: [], ttfb: [], bytes: [] },
-    errorKinds: {},
-    timeline: [],
-    stressSteps: [],
-    breakingPoint: null,
-    stopReason: null,
-    finished: false,
-  }
+export function plannedSeconds(config: TestConfig): number {
+  return config.mode === 'stress' ? stressStepUsers(config).length * config.durationSec : config.rampUpSec + config.durationSec
 }
 
-/** Run up to `budgetSec` seconds of the test, updating `state` in place. */
-export async function runChunk(state: LoadState, o: ChunkOptions): Promise<void> {
+export async function runLoad(o: RunOptions): Promise<LoadResults> {
   const { config, pages, limits } = o
-  if (state.finished) return
   const stopper = new AbortController()
-  const signal = stopper.signal
+  const signal = AbortSignal.any([o.signal, stopper.signal])
   const limiter = new RateLimiter(config.maxRps)
-  const s = state.samples
-  const chunkStartSec = state.elapsedSec
-  const chunkEndSec = Math.min(state.plannedSec, chunkStartSec + Math.max(1, Math.floor(o.budgetSec)))
+  const samples: Sample[] = []
+  const timeline: TimelinePoint[] = []
+  const startedAt = new Date()
   const t0 = performance.now()
-  const testMs = () => chunkStartSec * 1000 + (performance.now() - t0)
+  const elapsed = () => performance.now() - t0
 
+  let stopReason: string | null = null
   const stop = (reason: string, level: SafetyNote['level'] = 'stop') => {
-    if (state.stopReason) return
-    state.stopReason = reason
+    if (stopReason) return
+    stopReason = reason
     o.onSafety({ level, message: reason })
     stopper.abort()
   }
 
+  // ----- How many users should be active right now -----
   const stress = config.mode === 'stress'
   const steps = stress ? stressStepUsers(config) : []
+  const plannedSec = Math.min(plannedSeconds(config), limits.maxTotalSec)
   const desiredUsers = (sec: number): number => {
     if (stress) return steps[Math.min(steps.length - 1, Math.floor(sec / config.durationSec))]!
     if (config.rampUpSec <= 0 || sec >= config.rampUpSec) return config.virtualUsers
@@ -105,42 +68,27 @@ export async function runChunk(state: LoadState, o: ChunkOptions): Promise<void>
 
   // ----- Virtual users -----
   let active = 0
-  let target = desiredUsers(chunkStartSec)
-  let accepting = true
-  const inFlight = new Map<number, { started: number; page: number; controller: AbortController }>()
-  let reqId = 0
-
-  const record = (at: number, page: number, status: number, total: number, ttfb: number, bytes: number, error?: string) => {
-    s.at.push(Math.round(at))
-    s.page.push(page)
-    s.status.push(status)
-    s.total.push(Math.round(total))
-    s.ttfb.push(Math.round(ttfb))
-    s.bytes.push(bytes)
-    if (error) state.errorKinds[error] = (state.errorKinds[error] ?? 0) + 1
-  }
+  let peakUsers = 0
+  let sent = 0
+  let target = desiredUsers(0)
 
   const virtualUser = async (id: number) => {
     active++
-    state.peakUsers = Math.max(state.peakUsers, active)
-    let n = id + state.sent
+    peakUsers = Math.max(peakUsers, active)
+    let n = id
     try {
-      while (accepting && !signal.aborted && id < target) {
+      while (!signal.aborted && id < target) {
         await limiter.take(signal)
-        if (!accepting || signal.aborted || id >= target) break
-        if (state.sent >= limits.maxTotalRequests) {
+        if (signal.aborted || id >= target) break
+        if (sent >= limits.maxTotalRequests) {
           stop(`Reached the safety cap of ${limits.maxTotalRequests.toLocaleString()} requests.`, 'warn')
           break
         }
-        state.sent++
+        sent++
         const page = n++ % pages.length
-        const myId = ++reqId
-        const controller = new AbortController()
-        inFlight.set(myId, { started: testMs(), page, controller })
-        const r = await timedFetch(pages[page]!, { signal: controller.signal, timeoutMs: 30000 })
-        inFlight.delete(myId)
-        if (r.error === 'Aborted') break // cut off at the chunk boundary; handled below
-        record(testMs(), page, r.status, r.totalMs, r.ttfbMs, r.bytes, r.error)
+        const r = await timedFetch(pages[page]!, { signal, timeoutMs: 30000 })
+        if (r.error === 'Aborted') break // cut off by our own stop; not the site's fault
+        samples.push({ at: elapsed(), page, status: r.status, ttfb: r.ttfbMs, total: r.totalMs, bytes: r.bytes, error: r.error })
         if (r.status === 429) stop('The site responded 429 (Too Many Requests), so the test stopped straight away.')
         if (r.status === 503 && r.headers.get('retry-after'))
           stop('The site responded 503 with Retry-After (it asked us to back off), so the test stopped.')
@@ -153,38 +101,36 @@ export async function runChunk(state: LoadState, o: ChunkOptions): Promise<void>
 
   const workers: Promise<void>[] = []
   let spawned = 0
-  const syncUsers = (sec: number) => {
-    target = desiredUsers(sec)
+  const syncUsers = () => {
+    // The target only ever rises (ramp-up, stress steps), so new users just get added.
+    target = desiredUsers(elapsed() / 1000)
     while (spawned < target) workers.push(virtualUser(spawned++))
   }
 
   // ----- Stress steps -----
+  const stressSteps: StressStep[] = []
+  let breakingPoint: StressStep | null = null
+
   const evaluateStep = (stepIdx: number) => {
     const from = stepIdx * config.durationSec * 1000
     const to = from + config.durationSec * 1000
-    const lat: number[] = []
-    let errs = 0
-    for (let i = 0; i < s.at.length; i++) {
-      if (s.at[i]! < from || s.at[i]! >= to) continue
-      lat.push(s.total[i]!)
-      if (isErr(s.status[i]!)) errs++
-    }
-    lat.sort((a, b) => a - b)
-    const errorRate = lat.length ? errs / lat.length : 0
-    const reference = Math.max(o.baselineMs, state.stressSteps[0]?.p95Ms ?? 0, 50)
+    const s = samples.filter((x) => x.at >= from && x.at < to)
+    const lat = s.map((x) => x.total).sort((a, b) => a - b)
+    const errorRate = s.length ? s.filter(isError).length / s.length : 0
+    const reference = Math.max(o.baselineMs, stressSteps[0]?.p95Ms ?? 0, 50)
     const p95 = Math.round(percentile(lat, 95))
     const step: StressStep = {
       users: steps[stepIdx]!,
-      requests: lat.length,
-      rps: +(lat.length / config.durationSec).toFixed(1),
+      requests: s.length,
+      rps: +(s.length / config.durationSec).toFixed(1),
       errorRate: +errorRate.toFixed(4),
       p50Ms: Math.round(percentile(lat, 50)),
       p95Ms: p95,
-      healthy: errorRate < 0.05 && (state.stressSteps.length === 0 || p95 < reference * 3 + 300),
+      healthy: errorRate < 0.05 && (stressSteps.length === 0 || p95 < reference * 3 + 300),
     }
-    state.stressSteps.push(step)
-    if (!step.healthy && !state.breakingPoint) {
-      state.breakingPoint = step
+    stressSteps.push(step)
+    if (!step.healthy && !breakingPoint) {
+      breakingPoint = step
       stop(
         `Breaking point found at ${step.users} users (p95 ${p95} ms, ${(errorRate * 100).toFixed(1)}% errors). Stopped so the site can recover.`,
         'warn',
@@ -192,141 +138,96 @@ export async function runChunk(state: LoadState, o: ChunkOptions): Promise<void>
     }
   }
 
-  // ----- Per-second ticks -----
-  let lastIndex = s.at.length
-  const tick = async (second: number) => {
-    const lat: number[] = []
-    let errs = 0
-    let bytes = 0
-    for (let i = lastIndex; i < s.at.length; i++) {
-      lat.push(s.total[i]!)
-      if (isErr(s.status[i]!)) errs++
-      bytes += s.bytes[i]!
-    }
-    lastIndex = s.at.length
-    lat.sort((a, b) => a - b)
+  // ----- Per-second ticks and the circuit breaker -----
+  let lastIndex = 0
+  let second = 0
+  const tick = () => {
+    second++
+    const now = elapsed()
+    const fresh = samples.slice(lastIndex)
+    lastIndex = samples.length
+    const lat = fresh.map((x) => x.total).sort((a, b) => a - b)
     const point: TimelinePoint = {
       second,
       activeUsers: active,
-      requests: lat.length,
-      errors: errs,
+      requests: fresh.length,
+      errors: fresh.filter(isError).length,
       avgMs: lat.length ? Math.round(lat.reduce((a, b) => a + b, 0) / lat.length) : 0,
       p50Ms: Math.round(percentile(lat, 50)),
       p95Ms: Math.round(percentile(lat, 95)),
-      bytes,
+      bytes: fresh.reduce((n, x) => n + x.bytes, 0),
     }
-    state.timeline.push(point)
-    state.elapsedSec = second
-    let totalErrs = 0
-    for (const st of s.status) if (isErr(st)) totalErrs++
-    o.onTick(point, { requests: s.at.length, errors: totalErrs, elapsedSec: second, plannedSec: state.plannedSec })
+    timeline.push(point)
+    o.onTick(point, { requests: samples.length, errors: samples.filter(isError).length, elapsedSec: second, plannedSec })
 
-    // Circuit breaker on the last few seconds.
-    const since = second * 1000 - WINDOW_SEC * 1000
-    const recent: number[] = []
-    let recentErrs = 0
-    for (let i = s.at.length - 1; i >= 0 && s.at[i]! >= since; i--) {
-      recent.push(s.total[i]!)
-      if (isErr(s.status[i]!)) recentErrs++
-    }
+    const recent = samples.filter((x) => x.at >= now - WINDOW_SEC * 1000)
     if (recent.length >= 10) {
-      const errRate = recentErrs / recent.length
-      const p95 = percentile(recent.sort((a, b) => a - b), 95)
+      const errRate = recent.filter(isError).length / recent.length
+      const p95 = percentile(recent.map((x) => x.total).sort((a, b) => a - b), 95)
       if (errRate > 0.25) stop(`Over ${Math.round(errRate * 100)}% of recent requests failed, so the test stopped to protect the site.`)
       else if (p95 > Math.max(8000, o.baselineMs * 10))
         stop(`Responses slowed to ${Math.round(p95)} ms (p95), far above normal, so the test stopped to protect the site.`)
     }
+
     if (stress && second % config.durationSec === 0) evaluateStep(second / config.durationSec - 1)
-    if (await o.isStopRequested()) stop('Stopped by you.', 'warn')
+    if (second >= plannedSec) stopper.abort()
+    else syncUsers()
   }
 
-  syncUsers(chunkStartSec)
-  for (let second = chunkStartSec + 1; second <= chunkEndSec && !signal.aborted; second++) {
-    const due = t0 + (second - chunkStartSec) * 1000
-    await sleep(Math.max(0, due - performance.now()), signal)
+  syncUsers()
+  while (!signal.aborted) {
+    await sleep(Math.max(0, t0 + (second + 1) * 1000 - performance.now()), signal)
     if (signal.aborted) break
-    await tick(second)
-    if (!signal.aborted && second < chunkEndSec) syncUsers(second)
-  }
-
-  // ----- End of chunk: let in-flight requests finish briefly, then cut them off -----
-  accepting = false
-  if (!signal.aborted) stopper.abort() // wakes users waiting on the limiter or thinking
-  const graceEnd = performance.now() + GRACE_MS
-  while (inFlight.size && performance.now() < graceEnd) await sleep(50)
-  for (const r of inFlight.values()) {
-    const took = testMs() - r.started
-    if (took >= SLOW_CUTOFF_MS) record(testMs(), r.page, 0, took, took, 0, 'Timeout')
-    r.controller.abort()
+    tick()
   }
   await Promise.allSettled(workers)
-
-  if (state.stopReason || state.elapsedSec >= state.plannedSec) state.finished = true
-}
-
-export function plannedSeconds(config: TestConfig): number {
-  return config.mode === 'stress' ? stressStepUsers(config).length * config.durationSec : config.rampUpSec + config.durationSec
-}
-
-export function summarise(state: LoadState, pages: string[]): LoadResults {
-  const s = state.samples
-  const n = s.at.length
-  const totalSec = Math.max(1, state.elapsedSec)
-  const statusCodes: Record<string, number> = {}
-  const ok: number[] = []
-  const okTtfb: number[] = []
-  let errors = 0
-  let totalBytes = 0
-  for (let i = 0; i < n; i++) {
-    const st = s.status[i]!
-    const key = st === 0 ? 'Network error' : String(st)
-    statusCodes[key] = (statusCodes[key] ?? 0) + 1
-    if (isErr(st)) errors++
-    if (st > 0) {
-      ok.push(s.total[i]!)
-      okTtfb.push(s.ttfb[i]!)
-    }
-    totalBytes += s.bytes[i]!
+  if (o.signal.aborted && !stopReason) {
+    stopReason = typeof o.signal.reason === 'string' ? o.signal.reason : 'Stopped by you.'
+    o.onSafety({ level: 'warn', message: stopReason })
   }
-  const pageStats: PageStats[] = pages.map((url, p) => {
-    const lat: number[] = []
-    let errs = 0
-    let bytes = 0
-    for (let i = 0; i < n; i++) {
-      if (s.page[i] !== p) continue
-      lat.push(s.total[i]!)
-      bytes += s.bytes[i]!
-      if (isErr(s.status[i]!)) errs++
-    }
-    lat.sort((a, b) => a - b)
+
+  // ----- Summarise -----
+  const totalSec = Math.max(1, second)
+  const errors = samples.filter(isError)
+  const statusCodes: Record<string, number> = {}
+  const errorKinds: Record<string, number> = {}
+  for (const s of samples) {
+    const key = s.status === 0 ? 'Network error' : String(s.status)
+    statusCodes[key] = (statusCodes[key] ?? 0) + 1
+    if (s.error) errorKinds[s.error] = (errorKinds[s.error] ?? 0) + 1
+  }
+  const pageStats: PageStats[] = pages.map((url, i) => {
+    const s = samples.filter((x) => x.page === i)
+    const lat = s.map((x) => x.total).sort((a, b) => a - b)
     return {
       url,
-      requests: lat.length,
-      errors: errs,
+      requests: s.length,
+      errors: s.filter(isError).length,
       avgMs: lat.length ? Math.round(lat.reduce((a, b) => a + b, 0) / lat.length) : 0,
       p95Ms: Math.round(percentile(lat, 95)),
-      avgBytes: lat.length ? Math.round(bytes / lat.length) : 0,
+      avgBytes: s.length ? Math.round(s.reduce((n, x) => n + x.bytes, 0) / s.length) : 0,
     }
   })
+  const ok = samples.filter((s) => s.status > 0)
   return {
-    startedAt: state.startedAt,
+    startedAt: startedAt.toISOString(),
     durationSec: totalSec,
-    totalRequests: n,
-    totalErrors: errors,
-    errorRate: n ? errors / n : 0,
-    rps: +(n / totalSec).toFixed(2),
-    peakUsers: state.peakUsers,
-    totalBytes,
-    latency: latencyStats(ok),
-    ttfb: latencyStats(okTtfb),
+    totalRequests: samples.length,
+    totalErrors: errors.length,
+    errorRate: samples.length ? errors.length / samples.length : 0,
+    rps: +(samples.length / totalSec).toFixed(2),
+    peakUsers,
+    totalBytes: samples.reduce((n, x) => n + x.bytes, 0),
+    latency: latencyStats(ok.map((s) => s.total)),
+    ttfb: latencyStats(ok.map((s) => s.ttfb)),
     statusCodes,
-    errorKinds: state.errorKinds,
-    histogram: histogram(ok),
-    timeline: state.timeline,
+    errorKinds,
+    histogram: histogram(ok.map((s) => s.total)),
+    timeline,
     pages: pageStats,
-    stressSteps: state.stressSteps,
-    breakingPoint: state.breakingPoint,
-    stoppedEarly: state.stopReason !== null,
-    stopReason: state.stopReason,
+    stressSteps,
+    breakingPoint,
+    stoppedEarly: stopReason !== null,
+    stopReason,
   }
 }

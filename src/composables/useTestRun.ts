@@ -1,6 +1,5 @@
 import { reactive } from 'vue'
-import { api, readError } from '../api.ts'
-import type { EventsPage, PageAnalysis, Phase, SafetyNote, TestConfig, TestEvent, TestReport, TimelinePoint, UmbracoInfo } from '../../shared/types.ts'
+import type { PageAnalysis, Phase, SafetyNote, TestConfig, TestEvent, TestReport, TimelinePoint, UmbracoInfo } from '../../shared/types.ts'
 
 export interface RunState {
   status: 'idle' | 'running' | 'done' | 'failed'
@@ -34,7 +33,7 @@ const initial = (): RunState => ({
 
 export function useTestRun() {
   const state = reactive<RunState>(initial())
-  /** Bumped on every start/reset so an old step loop knows to quit. */
+  /** Bumped on every start/reset so a late response from an old run is ignored. */
   let run = 0
 
   function handle(e: TestEvent) {
@@ -68,43 +67,38 @@ export function useTestRun() {
     }
   }
 
-  /**
-   * The test advances one short step per request (a few seconds each), which keeps every
-   * server call inside a serverless function's time limit. Closing the tab ends the test.
-   */
-  async function drive(id: string, myRun: number) {
-    let after = 0
-    let failures = 0
-    while (myRun === run) {
-      const res = await api(`/api/tests/${id}/step`, { after }).catch(() => null)
-      if (myRun !== run) return
-      if (!res || !res.ok) {
-        // Ride out a brief network blip, but give up rather than retry forever.
-        if (res && res.status !== 409 && res.status < 500) throw new Error(await readError(res))
-        if (++failures > 5) throw new Error(res ? await readError(res) : 'Lost connection to the test server.')
-        await new Promise((r) => setTimeout(r, 1500 * failures))
-        continue
-      }
-      failures = 0
-      const page = (await res.json()) as EventsPage
-      page.events.forEach(handle)
-      after += page.events.length
-      if (page.done) {
-        if (state.status === 'running') state.status = state.report ? 'done' : 'failed'
-        return
-      }
-    }
-  }
+  let source: EventSource | null = null
 
   async function start(config: TestConfig) {
     const myRun = ++run
+    source?.close()
     Object.assign(state, initial(), { status: 'running', phaseMessage: 'Starting…' })
     try {
-      const res = await api('/api/tests', config)
-      if (!res.ok) throw new Error(await readError(res))
-      const { id } = (await res.json()) as { id: string }
-      state.testId = id
-      await drive(id, myRun)
+      const res = await fetch('/api/tests', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(config),
+      })
+      const body = await res.json()
+      if (!res.ok) throw new Error(body.error ?? `Server error ${res.status}`)
+      if (myRun !== run) return
+      state.testId = body.id
+      // Live progress. Closing the page closes this stream, and the server then stops the test.
+      source = new EventSource(`/api/tests/${body.id}/events`)
+      source.onmessage = (m) => {
+        const e = JSON.parse(m.data) as TestEvent
+        handle(e)
+        if (e.type === 'phase' && (e.phase === 'done' || e.phase === 'failed')) {
+          source?.close()
+          source = null
+        }
+      }
+      source.onerror = () => {
+        if (state.status === 'running' && source?.readyState === EventSource.CLOSED) {
+          state.status = 'failed'
+          state.error = 'Lost connection to the test server. Is it still running?'
+        }
+      }
     } catch (err) {
       if (myRun !== run) return
       state.status = 'failed'
@@ -113,11 +107,13 @@ export function useTestRun() {
   }
 
   async function stop() {
-    if (state.testId) await api(`/api/tests/${state.testId}/stop`, {})
+    if (state.testId) await fetch(`/api/tests/${state.testId}/stop`, { method: 'POST' })
   }
 
   function reset() {
     run++
+    source?.close()
+    source = null
     Object.assign(state, initial())
   }
 

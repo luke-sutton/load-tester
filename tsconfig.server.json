@@ -1,7 +1,7 @@
 // The Node test server runs .ts files directly (Node type-stripping), so only erasable syntax is allowed.
 {
   "extends": "@tsconfig/node24/tsconfig.json",
-  "include": ["server/**/*", "shared/**/*", "netlify/**/*"],
+  "include": ["server/**/*", "shared/**/*"],
   "compilerOptions": {
     "module": "nodenext",
     "moduleResolution": "nodenext",

@@ -1,7 +1,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import type { SafetyNote, TestConfig } from '../shared/types.ts'
-import { applyLimits, isLocalHost, parseRobots, parseTarget, UNVERIFIED_LIMITS, VERIFIED_LIMITS } from './safety.ts'
+import { applyLimits, LIMITS, parseRobots, parseTarget } from './safety.ts'
 import { latencyStats } from './stats.ts'
 
 const base: TestConfig = {
@@ -43,24 +43,18 @@ test('robots.txt: wildcards and $ anchors', () => {
   assert.equal(r.isAllowed('/page?print=1'), false)
 })
 
-test('unverified sites are clamped to light limits and cannot stress test', () => {
+test('settings are clamped to the limits, with a note for each change', () => {
   const notes: SafetyNote[] = []
-  const c = applyLimits({ ...base, mode: 'stress', virtualUsers: 500, maxRps: 1000, durationSec: 9999 }, UNVERIFIED_LIMITS, notes)
-  assert.equal(c.mode, 'load')
-  assert.equal(c.virtualUsers, UNVERIFIED_LIMITS.maxUsers)
-  assert.equal(c.maxRps, UNVERIFIED_LIMITS.maxRps)
-  assert.equal(c.durationSec, UNVERIFIED_LIMITS.maxDurationSec)
-  assert.ok(notes.length >= 4)
-})
-
-test('verified sites keep stress mode', () => {
-  const c = applyLimits({ ...base, mode: 'stress', virtualUsers: 50 }, VERIFIED_LIMITS, [])
+  const c = applyLimits({ ...base, mode: 'stress', virtualUsers: 5000, maxRps: 9999, durationSec: 99_999 }, LIMITS, notes)
   assert.equal(c.mode, 'stress')
-  assert.equal(c.virtualUsers, 50)
+  assert.equal(c.virtualUsers, LIMITS.maxUsers)
+  assert.equal(c.maxRps, LIMITS.maxRps)
+  assert.equal(c.durationSec, LIMITS.maxDurationSec)
+  assert.ok(notes.length >= 3)
 })
 
 test('bad numbers fall back to safe values', () => {
-  const c = applyLimits({ ...base, virtualUsers: Number.NaN, maxRps: -3 }, UNVERIFIED_LIMITS, [])
+  const c = applyLimits({ ...base, virtualUsers: Number.NaN, maxRps: -3 }, LIMITS, [])
   assert.equal(c.virtualUsers, 1)
   assert.equal(c.maxRps, 1)
 })
@@ -69,14 +63,6 @@ test('parseTarget adds https and rejects other schemes and credentials', () => {
   assert.equal(parseTarget('example.com/about').href, 'https://example.com/about')
   assert.throws(() => parseTarget('ftp://example.com'))
   assert.throws(() => parseTarget('https://user:pw@example.com'))
-})
-
-test('only loopback addresses count as local', () => {
-  assert.ok(isLocalHost('localhost'))
-  assert.ok(isLocalHost('127.0.0.1'))
-  assert.ok(isLocalHost('[::1]'))
-  assert.ok(!isLocalHost('192.168.1.10'))
-  assert.ok(!isLocalHost('example.com'))
 })
 
 test('latency percentiles', () => {

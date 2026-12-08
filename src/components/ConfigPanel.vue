@@ -1,11 +1,11 @@
 <script setup lang="ts">
-import { computed, onMounted, reactive, ref, watch } from 'vue'
-import type { Limits, TestConfig, TestMode, VerificationInfo } from '../../shared/types.ts'
-import { api, readError } from '../api.ts'
+import { computed, onMounted, reactive, ref } from 'vue'
+import type { Limits, TestConfig, TestMode } from '../../shared/types.ts'
 
 defineProps<{ running: boolean }>()
 const emit = defineEmits<{ start: [config: TestConfig]; stop: [] }>()
 
+// Gentle defaults: a light test unless you deliberately turn it up.
 const config = reactive<TestConfig>({
   url: '',
   mode: 'load',
@@ -20,67 +20,24 @@ const config = reactive<TestConfig>({
   permissionConfirmed: false,
 })
 
-const fallbackLimits = ref<Limits>({ maxUsers: 10, maxDurationSec: 60, maxRps: 5, maxPages: 10, maxTotalRequests: 400, maxTotalSec: 90, stressAllowed: false })
-const verification = ref<VerificationInfo | null>(null)
-const checking = ref(false)
-const verifyError = ref<string | null>(null)
-const copied = ref(false)
-const limits = computed(() => verification.value?.limits ?? fallbackLimits.value)
+const limits = ref<Limits>({ maxUsers: 200, maxDurationSec: 600, maxRps: 200, maxPages: 50, maxTotalRequests: 100_000, maxTotalSec: 1800 })
 
 const modes: { id: TestMode; name: string; text: string }[] = [
   { id: 'performance', name: 'Quick check', text: 'One visitor. Speed, caching, page weight and Umbraco checks. About 20–50 requests.' },
   { id: 'load', name: 'Load test', text: 'Several users browsing at once, to see how response times hold up.' },
-  { id: 'stress', name: 'Stress test', text: 'Adds users in steps until the site slows, then stops. Verified sites only.' },
+  { id: 'stress', name: 'Stress test', text: 'Adds users in steps until the site slows, then stops.' },
 ]
 
 onMounted(async () => {
   try {
-    const res = await api('/api/limits')
-    if (res.ok) fallbackLimits.value = (await res.json()).unverified
+    const res = await fetch('/api/limits')
+    if (res.ok) limits.value = await res.json()
   } catch {
-    /* server not up yet; defaults are the same */
+    /* server not up yet; the defaults above match it */
   }
 })
 
-async function checkVerification() {
-  if (!config.url.trim()) return
-  checking.value = true
-  verifyError.value = null
-  try {
-    const res = await api(`/api/verification?url=${encodeURIComponent(config.url)}`)
-    if (!res.ok) throw new Error(await readError(res))
-    verification.value = await res.json()
-  } catch (err) {
-    verification.value = null
-    verifyError.value = err instanceof Error ? err.message : String(err)
-  } finally {
-    checking.value = false
-  }
-}
-
-let lastChecked = ''
-function onUrlCommit() {
-  if (config.url.trim() && config.url !== lastChecked) {
-    lastChecked = config.url
-    void checkVerification()
-  }
-}
-watch(
-  () => config.url,
-  () => {
-    verification.value = null
-    verifyError.value = null
-  },
-)
-
-// Keep values inside the current limits.
-watch(limits, (l) => {
-  config.virtualUsers = Math.min(config.virtualUsers, l.maxUsers)
-  config.durationSec = Math.min(config.durationSec, l.maxDurationSec)
-  config.maxRps = Math.min(config.maxRps, l.maxRps)
-  config.pagesToTest = Math.min(config.pagesToTest, l.maxPages)
-  if (!l.stressAllowed && config.mode === 'stress') config.mode = 'load'
-})
+const canGo = computed(() => Boolean(config.url) && config.permissionConfirmed)
 
 const plannedSec = computed(() => {
   if (config.mode === 'performance') return 0
@@ -93,15 +50,8 @@ const plannedSec = computed(() => {
 const estimate = computed(() => {
   const perUser = 1 / (config.thinkTimeMs / 1000 + 0.3)
   const rps = Math.min(config.maxRps, config.virtualUsers * perUser)
-  return Math.min(limits.value.maxTotalRequests, Math.round(rps * plannedSec.value))
+  return Math.min(limits.value.maxTotalRequests, Math.round(rps * Math.min(plannedSec.value, limits.value.maxTotalSec)))
 })
-
-async function copyToken() {
-  if (!verification.value) return
-  await navigator.clipboard.writeText(verification.value.token)
-  copied.value = true
-  setTimeout(() => (copied.value = false), 1500)
-}
 
 function go() {
   emit('start', { ...config })
@@ -121,54 +71,15 @@ function go() {
         placeholder="https://www.your-site.com"
         :disabled="running"
         required
-        @blur="onUrlCommit"
-        @keydown.enter="onUrlCommit"
       />
-      <button v-if="!running" class="btn btn-primary go" type="submit" :disabled="!config.url || !config.permissionConfirmed">Go</button>
+      <button v-if="!running" class="btn btn-primary go" type="submit" :disabled="!canGo">Go</button>
       <button v-else class="btn btn-danger go" type="button" @click="emit('stop')">Stop</button>
-    </div>
-
-    <div class="verify" :class="{ ok: verification?.verified }">
-      <template v-if="checking"><span class="badge badge-neutral">Checking</span> Looking for ownership verification…</template>
-      <template v-else-if="verifyError"><span class="badge badge-high">Error</span> {{ verifyError }}</template>
-      <template v-else-if="verification?.verified">
-        <span class="badge badge-good">Verified</span> {{ verification.reason }}
-      </template>
-      <template v-else-if="verification">
-        <div class="verify-head">
-          <span class="badge badge-low">Unverified</span>
-          <span>Light limits apply: up to {{ limits.maxUsers }} users, {{ limits.maxRps }} requests/second, {{ limits.maxDurationSec }}s.</span>
-        </div>
-        <details>
-          <summary>Own this site? Unlock higher limits and stress testing</summary>
-          <ol>
-            <li>Create a text file at <code>{{ verification.fileUrl }}</code></li>
-            <li>
-              Put this token in it: <code>{{ verification.token }}</code>
-              <button type="button" class="btn btn-sm" @click="copyToken">{{ copied ? 'Copied' : 'Copy' }}</button>
-            </li>
-            <li>
-              <button type="button" class="btn btn-sm" @click="checkVerification">Check again</button>
-            </li>
-          </ol>
-          <p class="muted small">
-            In Umbraco, put the file in <code>wwwroot/.well-known/</code> (Umbraco 9+) or the site root <code>.well-known</code> folder (Umbraco 7–8). IIS may need a MIME
-            mapping for files without a usual extension; .txt is served by default.
-          </p>
-        </details>
-      </template>
-      <template v-else><span class="muted">Enter an address to check its limits.</span></template>
     </div>
 
     <fieldset class="modes" :disabled="running">
       <legend class="sr">Test type</legend>
-      <label
-        v-for="m in modes"
-        :key="m.id"
-        class="mode"
-        :class="{ active: config.mode === m.id, locked: m.id === 'stress' && !limits.stressAllowed }"
-      >
-        <input v-model="config.mode" type="radio" name="mode" :value="m.id" :disabled="m.id === 'stress' && !limits.stressAllowed" />
+      <label v-for="m in modes" :key="m.id" class="mode" :class="{ active: config.mode === m.id }">
+        <input v-model="config.mode" type="radio" name="mode" :value="m.id" />
         <strong>{{ m.name }}</strong>
         <span>{{ m.text }}</span>
       </label>
@@ -225,7 +136,7 @@ function go() {
 
     <label class="consent">
       <input v-model="config.permissionConfirmed" type="checkbox" :disabled="running" />
-      <span>I own this website or have the owner's permission to test it.</span>
+      <span>I have permission to test this website.</span>
     </label>
   </form>
 </template>
@@ -252,34 +163,6 @@ function go() {
   font-size: 16px;
   padding: 0 28px;
   border-radius: 10px;
-}
-.verify {
-  font-size: 13px;
-  padding: 10px 12px;
-  border-radius: 10px;
-  background: var(--surface-2);
-  display: grid;
-  gap: 6px;
-}
-.verify-head {
-  display: flex;
-  gap: 8px;
-  align-items: center;
-  flex-wrap: wrap;
-}
-.verify summary {
-  cursor: pointer;
-  color: var(--accent);
-}
-.verify ol {
-  margin: 8px 0;
-  padding-left: 20px;
-  display: grid;
-  gap: 6px;
-}
-.small {
-  font-size: 12px;
-  margin: 0;
 }
 fieldset {
   border: 0;
@@ -318,10 +201,6 @@ fieldset {
   outline: 2px solid var(--accent);
   outline-offset: 2px;
 }
-.mode.locked {
-  opacity: 0.55;
-  cursor: not-allowed;
-}
 .fields {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
@@ -355,7 +234,7 @@ fieldset {
 .consent {
   display: flex;
   gap: 8px;
-  align-items: center;
+  align-items: baseline;
   font-size: 14px;
 }
 .sr {

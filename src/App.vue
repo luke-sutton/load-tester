@@ -1,20 +1,11 @@
 <script setup lang="ts">
-import { onMounted, ref } from 'vue'
+import { ref } from 'vue'
 import type { TestConfig } from '../shared/types.ts'
-import { api, loadSession, session } from './api.ts'
 import ConfigPanel from './components/ConfigPanel.vue'
 import Dashboard from './components/Dashboard.vue'
-import LoginPanel from './components/LoginPanel.vue'
 import { useTestRun } from './composables/useTestRun.ts'
 
-const { state, start, stop, reset } = useTestRun()
-onMounted(loadSession)
-
-async function logout() {
-  await api('/api/logout', {})
-  reset()
-  session.authenticated = false
-}
+const { state, start, stop } = useTestRun()
 const mode = ref<TestConfig['mode']>('load')
 
 function onStart(config: TestConfig) {
@@ -30,11 +21,8 @@ function onStart(config: TestConfig) {
         <h1>Site Load Tester</h1>
         <p class="muted">Load, performance and stress testing with built-in safety limits and Umbraco checks.</p>
       </div>
-      <button v-if="session.authRequired && session.authenticated" class="btn btn-sm" type="button" @click="logout">Log out</button>
     </header>
 
-    <LoginPanel v-if="session.checked && session.authRequired && !session.authenticated" />
-    <template v-else-if="session.checked">
     <section class="panel">
       <ConfigPanel :running="state.status === 'running'" @start="onStart" @stop="stop" />
     </section>
@@ -48,11 +36,12 @@ function onStart(config: TestConfig) {
       <div>
         <h2>How it stays safe</h2>
         <ul>
-          <li>Honours robots.txt, including Crawl-delay, and identifies itself in every request.</li>
           <li>Caps requests per second across all users, not just the number of users.</li>
           <li>Stops on its own if the site slows sharply, errors, or sends 429/503.</li>
-          <li>Unverified sites get a light test only; stress testing needs proof of ownership.</li>
+          <li>Stress tests stop at the breaking point instead of pushing further.</li>
+          <li>Identifies itself in every request, and skips pages robots.txt excludes.</li>
           <li>Only fetches public pages with GET. Never submits forms or logs in.</li>
+          <li>Closing this page stops a running test.</li>
         </ul>
       </div>
       <div>
@@ -65,7 +54,6 @@ function onStart(config: TestConfig) {
         </ul>
       </div>
     </section>
-    </template>
   </div>
 </template>
 
